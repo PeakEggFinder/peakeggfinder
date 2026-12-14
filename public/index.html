@@ -31,8 +31,7 @@
     };
   </script>
   <script src="https://unpkg.com/lucide@latest"></script>
-<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-database-compat.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
   <style>
     @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
     body {
@@ -487,12 +486,10 @@
   const LS_FILTERS = 'eggFinder.filters';
   const LS_LIVE = 'eggFinder.live';
   const API_BASE = 'https://peakeggfinder.egg-pet-logs.workers.dev';
-  // Bots push valuable pets here (same database as the tracker). Public read is
-  // allowed by firebase-tracker-rules.json, so the page needs no Firebase auth.
-  const ALERTS_DB_URL = 'https://robloxtracker-90ba3-default-rtdb.asia-southeast1.firebasedatabase.app';
-  const ALERTS_PATH = 'alerts';
+  // Live alerts come from the Worker proxy (/api/alerts/live); the tracker DB
+  // rules deny public reads, so the page never touches Firebase directly.
   const ALERT_FRESH_MS = 120000;    // act on pushes younger than 2 minutes
-  const POLL_MS = 180000;           // slow fallback; Firebase alerts handle live updates
+  const POLL_MS = 180000;           // slow fallback; the Worker alert poll handles live updates
   const IDLE_MS = 15 * 60000;       // stop polling an unattended tab
 
   const state = {
@@ -515,8 +512,7 @@
     autoJoinWindow: 0,
     autoJoinedOnce: false,
     filters: { q: '', minEarn: '', sort: 'recent', mutated: false },
-    alertApp: null,
-    alertRef: null,
+    alertTimer: null,
     alertsSeen: new Set(),
     alertLogs: [],
     lastPointerKey: '',
@@ -933,59 +929,27 @@
     autoJoinCandidate(a);
   }
   function stopAlertFeed() {
-    try { if (state.alertRef) state.alertRef.off(); } catch { /* ignore */ }
-    state.alertRef = null;
-    try {
-      const app = state.alertApp;
-      if (app) Promise.resolve(app.delete()).catch(() => {});
-    } catch { /* ignore */ }
-    state.alertApp = null;
+    if (state.alertTimer) clearInterval(state.alertTimer);
+    state.alertTimer = null;
   }
   function startAlertFeed() {
-    if (state.alertRef || !state.token || !state.auth) return;
-    if (typeof firebase === 'undefined' || !ALERTS_DB_URL) return;
-    try {
-      let app;
+    if (state.alertTimer || !state.token || !state.auth) return;
+    const tick = async () => {
+      if (!state.token || !state.auth) return;
       try {
-        app = firebase.app('eggAlerts');
+        const feed = await api('/api/alerts/live?limit=30');
+        if (!feed || typeof feed !== 'object') return;
+        for (const key of Object.keys(feed)) {
+          const alert = feed[key];
+          if (alert && alert.pet) acceptAlert(alert);
+        }
       } catch {
-        app = firebase.initializeApp({ databaseURL: ALERTS_DB_URL }, 'eggAlerts');
+        // Worker/network hiccup; the next tick retries.
       }
-      state.alertApp = app;
-      state.alertRef = app.database().ref(ALERTS_PATH).orderByKey().limitToLast(30);
-      state.alertRef.on('child_added', (snap) => acceptAlert(snap.val()));
-    } catch (err) {
-      console.warn('[alerts] live feed unavailable', err);
-      state.alertRef = null;
-      state.alertApp = null;
-    }
+    };
+    tick();
+    state.alertTimer = setInterval(tick, 1000);
   }
-
-  async function checkLastAlertPointer() {
-    if (state.alertRef || !state.token || !state.auth) return;
-    try {
-      const pointerRes = await fetch(ALERTS_DB_URL + '/' + ALERTS_PATH + '/last.json', { cache: 'no-store' });
-      if (!pointerRes.ok) return;
-      const pointer = await pointerRes.json();
-      if (!pointer || !pointer.key || pointer.key === state.lastPointerKey) return;
-      state.lastPointerKey = pointer.key;
-      // The hopper writes "last" once per batch, so pull the recent alerts (the
-      // same list the Lua panel and the desktop app merge) instead of only the
-      // pointer's single alert. acceptAlert() dedupes.
-      const feedRes = await fetch(
-        ALERTS_DB_URL + '/' + ALERTS_PATH + '.json?orderBy=' + encodeURIComponent('"$key"') + '&limitToLast=20',
-        { cache: 'no-store' }
-      );
-      if (!feedRes.ok) return;
-      const feed = await feedRes.json();
-      if (!feed || typeof feed !== 'object') return;
-      for (const key of Object.keys(feed)) {
-        const alert = feed[key];
-        if (alert && alert.pet) acceptAlert(alert);
-      }
-    } catch { /* Firefox/Safari may block this; the normal poll still runs. */ }
-  }
-  setInterval(checkLastAlertPointer, 2000);
 
   async function loadSnapshot(windowStart) {
     try {
